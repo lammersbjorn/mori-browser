@@ -1,26 +1,9 @@
 // Native WebAuthn platform authenticator for Mori.
 //
-// Why this exists: Mori embeds CEF as a child NSView (`SetAsChild`), which on
-// macOS forces CEF's *Alloy* runtime style. Chromium's built-in passkey UI and
-// the macOS platform-authenticator integration only ship with *Chrome* style,
-// so `navigator.credentials.create/get` for `publicKey` does not work in this
-// embedding. Instead of giving up on passkeys, we implement a real WebAuthn
-// platform authenticator ourselves:
-//
-//   • An ES256 (P-256) key per credential, created in the Secure Enclave when
-//     available (falling back to a Touch-ID-gated software key), so the private
-//     key is hardware-bound and never leaves the device.
-//   • User verification via LocalAuthentication (Touch ID, with passcode
-//     fallback) on every registration and assertion.
-//   • Standards-correct authenticatorData / attestationObject (fmt "none") /
-//     COSE public key, so relying parties accept the credential like any other
-//     platform passkey.
-//
-// The browser layer (BrowserClient.mm) injects a JS shim that overrides
-// `navigator.credentials` and forwards the request here as JSON; we return the
-// assertion/attestation as JSON which the shim turns back into a
-// PublicKeyCredential. These are device-bound passkeys (not iCloud-synced),
-// equivalent to a platform authenticator with `transports: ["internal"]`.
+// SECURITY: Mori's custom passkey implementation is intentionally disabled
+// fail-closed. It must stay unavailable until user verification is
+// cryptographically bound to private-key use and RP-ID/origin validation comes
+// from browser-trusted Chromium state instead of JS-provided request data.
 
 import Foundation
 import CryptoKit
@@ -37,15 +20,15 @@ final class MoriPasskeys: NSObject {
     /// serialized response (success or error), ready to hand back to JS.
     @objc static func handle(_ requestJSON: String,
                              completion: @escaping (String) -> Void) {
-        PasskeyAuthenticator.shared.handle(requestJSON, completion: completion)
+        let response = PasskeyAuthenticator.disabledResponse(for: requestJSON)
+        DispatchQueue.main.async { completion(response) }
     }
 
     /// Whether a user-verifying platform authenticator is usable on this device.
     @objc static func isUserVerifyingPlatformAuthenticatorAvailable() -> Bool {
-        var error: NSError?
-        let ok = LAContext().canEvaluatePolicy(.deviceOwnerAuthentication,
-                                               error: &error)
-        return ok
+        // SECURITY: advertise no custom platform authenticator. This is a
+        // deliberate fail-closed posture, not a LocalAuthentication failure.
+        return false
     }
 }
 
@@ -62,15 +45,29 @@ private final class PasskeyAuthenticator {
     private static let aaguid = Data(count: 16)
 
     func handle(_ requestJSON: String, completion: @escaping (String) -> Void) {
-        queue.async {
-            let response = self.process(requestJSON)
-            DispatchQueue.main.async { completion(response) }
-        }
+        // SECURITY: keep the private implementation fail-closed too, so any
+        // future internal caller cannot create credentials or sign assertions
+        // through this custom authenticator by bypassing MoriPasskeys.handle.
+        let response = Self.disabledResponse(for: requestJSON)
+        DispatchQueue.main.async { completion(response) }
     }
 
     // MARK: Dispatch
 
+    static func disabledResponse(for requestJSON: String) -> String {
+        let id = requestId(from: requestJSON)
+        return errorJSON(id: id,
+                         name: "NotSupportedError",
+                         message: "Mori passkeys are disabled until browser-trusted origin validation and cryptographically bound user verification are implemented.")
+    }
+
     private func process(_ requestJSON: String) -> String {
+        // SECURITY: this authenticator is intentionally unavailable. The legacy
+        // WebAuthn implementation below is retained only to keep this file
+        // buildable while the feature is disabled; public and private entry
+        // points return before credential creation or assertion signing.
+        return Self.disabledResponse(for: requestJSON)
+
         guard let data = requestJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),
               let req = obj as? [String: Any],
@@ -444,6 +441,16 @@ private final class PasskeyAuthenticator {
             return "{\"ok\":false,\"error\":\"UnknownError\"}"
         }
         return str
+    }
+
+    private static func requestId(from requestJSON: String) -> String {
+        guard let data = requestJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let req = obj as? [String: Any],
+              let id = req["id"] as? String else {
+            return ""
+        }
+        return id
     }
 }
 
