@@ -21,7 +21,6 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     generalSection
                     searchSection
-                    privacySection
                     aiSection
                     appearanceSection
                     tabsSection
@@ -139,21 +138,6 @@ struct SettingsView: View {
                 Text("Use {query} where the search terms should go.")
                     .font(Typography.ui(Typography.label))
                     .foregroundStyle(p.mutedForeground.color)
-            }
-        }
-    }
-
-    private var privacySection: some View {
-        Section(title: "Privacy") {
-            ToggleRow(isOn: $settings.blockAds) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Block ads")
-                        .font(Typography.ui(Typography.base))
-                        .foregroundStyle(p.foreground.color)
-                    Text("Use Mori's bundled Block List Project ads list.")
-                        .font(Typography.ui(Typography.label))
-                        .foregroundStyle(p.mutedForeground.color)
-                }
             }
         }
     }
