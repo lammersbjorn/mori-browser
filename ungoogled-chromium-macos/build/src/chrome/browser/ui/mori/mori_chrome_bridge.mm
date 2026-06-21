@@ -1755,9 +1755,6 @@ static NSString* MoriMediaCommandScript(NSString* action, double value) {
   g_mori_auto_pip = enabled;
 }
 
-+ (void)setAdBlockerEnabled:(BOOL)enabled {
-}
-
 + (BOOL)cancelDownloadWithID:(uint32_t)downloadID {
   content::DownloadManager* manager = mori::MoriDownloadManager();
   if (!manager) {
