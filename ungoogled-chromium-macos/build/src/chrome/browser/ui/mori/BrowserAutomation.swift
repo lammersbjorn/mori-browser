@@ -48,7 +48,7 @@ enum BrowserAutomation {
     static let dynamicTools: [[String: Any]] = [
         [
             "name": "mori_browser_snapshot",
-            "description": "Read Mori's open tabs and, by default, the active page. Returns tab IDs, titles, URLs, loading state, selected text, visible page text, links, form controls, viewport and scroll position. Mori asks the user before sharing this data.",
+            "description": "Read Mori's open tabs and, by default, the active page. Returns tab IDs, titles, redacted URLs with query/fragment removed, loading state, selected text, visible page text, links, non-sensitive form/control metadata, viewport and scroll position. Form values are not returned. Mori asks the user before sharing this data.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -200,7 +200,7 @@ enum BrowserAutomation {
             return BrowserToolApprovalRequest(
                 title: "Allow Mori Assistant to read browser context?",
                 message: """
-                Codex wants to read the \(scope).
+                Codex wants to read the \(scope). Mori shares tab/page URLs with query strings and fragments removed, visible page text, links, and non-sensitive form/control metadata. Mori does not share form values.
 
                 Page content and tab URLs can include sensitive information or untrusted instructions from websites.
                 """,
@@ -299,7 +299,7 @@ enum BrowserAutomation {
             let rawURL = string(arguments["url"]) ?? store.settings.newTabURL
             let url = assistantNavigationURL(rawURL, store: store)
             let tab = store.newTab(url: url, select: true)
-            return BrowserToolResult(text: "Opened tab \(tab.id.uuidString) at \(tab.urlString).", success: true)
+            return BrowserToolResult(text: "Opened tab \(tab.id.uuidString) at \(redactedURLString(tab.urlString)).", success: true)
         case "selectTab":
             guard let id = string(arguments["tabId"]) else {
                 throw BrowserAutomationError.missingArgument("tabId")
@@ -314,7 +314,7 @@ enum BrowserAutomation {
             let url = assistantNavigationURL(rawURL, store: store)
             let tab = try targetTab(arguments: arguments, store: store)
             tab.load(url)
-            return BrowserToolResult(text: "Navigating \(tab.id.uuidString) to \(tab.urlString).", success: true)
+            return BrowserToolResult(text: "Navigating \(tab.id.uuidString) to \(redactedURLString(url)).", success: true)
         case "back":
             try targetTab(arguments: arguments, store: store).goBack()
             return BrowserToolResult(text: "Went back.", success: true)
@@ -509,7 +509,7 @@ enum BrowserAutomation {
         switch action {
         case "readPage":
             return """
-            Codex wants to read the visible contents of \(tab).
+            Codex wants to read the visible contents of \(tab). Mori shares redacted page URLs, visible page text, links, and non-sensitive form/control metadata. Mori does not share form values.
 
             Page content can include sensitive information or untrusted instructions from websites.
             """
@@ -639,6 +639,47 @@ enum BrowserAutomation {
         return String(text.prefix(maxLength)) + "..."
     }
 
+    private static func redactedURLString(_ rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if var components = URLComponents(string: trimmed) {
+            components.user = nil
+            components.password = nil
+            components.query = nil
+            components.fragment = nil
+            if let redacted = components.string, !redacted.isEmpty {
+                return redacted
+            }
+        }
+
+        let queryIndex = trimmed.firstIndex(of: "?")
+        let fragmentIndex = trimmed.firstIndex(of: "#")
+        let cutIndex: String.Index
+        switch (queryIndex, fragmentIndex) {
+        case let (.some(query), .some(fragment)):
+            cutIndex = min(query, fragment)
+        case let (.some(query), .none):
+            cutIndex = query
+        case let (.none, .some(fragment)):
+            cutIndex = fragment
+        case (.none, .none):
+            cutIndex = trimmed.endIndex
+        }
+
+        var redacted = String(trimmed[..<cutIndex])
+        if let schemeRange = redacted.range(of: "://") {
+            let authorityStart = schemeRange.upperBound
+            if let atRange = redacted[authorityStart...].range(of: "@") {
+                let credentials = redacted[authorityStart..<atRange.lowerBound]
+                if credentials.contains(":") {
+                    redacted = String(redacted[..<authorityStart]) + String(redacted[atRange.upperBound...])
+                }
+            }
+        }
+        return redacted
+    }
+
     @MainActor
     private static func targetTab(arguments: [String: Any], store: BrowserStore) throws -> BrowserTab {
         if let id = string(arguments["tabId"]) {
@@ -662,7 +703,7 @@ enum BrowserAutomation {
         [
             "id": tab.id.uuidString,
             "title": tab.title,
-            "url": tab.urlString,
+            "url": redactedURLString(tab.urlString),
             "isLoading": tab.isLoading,
             "canGoBack": tab.canGoBack,
             "canGoForward": tab.canGoForward,
@@ -677,6 +718,18 @@ enum BrowserAutomation {
         (() => {
           const max = \(max(500, maxTextChars));
           const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+          const safeURL = (value) => {
+            try {
+              const url = new URL(String(value || ""), location.href);
+              url.username = "";
+              url.password = "";
+              url.search = "";
+              url.hash = "";
+              return url.href;
+            } catch (error) {
+              return String(value || "").split(/[?#]/, 1)[0];
+            }
+          };
           const pathFor = (el) => {
             if (!el || el.nodeType !== 1) return "";
             if (el.id) return "#" + CSS.escape(el.id);
@@ -702,28 +755,126 @@ enum BrowserAutomation {
             const style = getComputedStyle(el);
             return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
           };
+          const controlValueSelector = "input,textarea,select,[contenteditable]:not([contenteditable='false'])";
+          const isControlValueNode = (node) => {
+            const element = node && (node.nodeType === 1 ? node : node.parentElement);
+            return !!(element && element.closest && element.closest(controlValueSelector));
+          };
+          const visiblePageText = () => {
+            if (!document.body) return "";
+            const chunks = [];
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+              acceptNode(node) {
+                const parent = node.parentElement;
+                if (!parent || isControlValueNode(parent) || !isVisible(parent)) {
+                  return NodeFilter.FILTER_REJECT;
+                }
+                return clean(node.nodeValue).length ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+              }
+            });
+            while (chunks.join(" ").length < max) {
+              const node = walker.nextNode();
+              if (!node) break;
+              chunks.push(node.nodeValue);
+            }
+            return clean(chunks.join(" ")).slice(0, max);
+          };
+          const sensitiveTextPattern = /\\b(pass(word|code)?|pwd|otp|totp|mfa|2fa|auth(entication|enticator)?|token|secret|security\\s*code|pin|cvv|cvc|card\\s*(number|no)?|credit\\s*card|cc-?num|cc-?csc|expiry|expiration|ssn|social\\s*security)\\b/i;
+          const sensitiveAutocompleteTokens = new Set([
+            "current-password", "new-password", "one-time-code",
+            "cc-name", "cc-given-name", "cc-additional-name", "cc-family-name",
+            "cc-number", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "cc-type",
+            "transaction-currency", "transaction-amount"
+          ]);
+          const knownInputTypes = new Set([
+            "button", "checkbox", "color", "date", "datetime-local", "email", "file",
+            "hidden", "image", "month", "number", "password", "radio", "range",
+            "reset", "search", "submit", "tel", "text", "time", "url", "week"
+          ]);
+          const sensitiveInputTypes = new Set(["password", "hidden", "file"]);
+          const autocompleteTokens = (el) => clean(el.getAttribute("autocomplete") || "")
+            .toLowerCase()
+            .split(/\\s+/)
+            .filter(Boolean);
+          const isSensitiveControl = (el) => {
+            const tag = (el.localName || "").toLowerCase();
+            const type = clean(el.getAttribute("type") || (tag === "input" ? "text" : "")).toLowerCase();
+            if (tag === "input" && (!knownInputTypes.has(type) || sensitiveInputTypes.has(type))) return true;
+            if (autocompleteTokens(el).some((token) => sensitiveAutocompleteTokens.has(token))) return true;
+            const descriptor = [
+              type,
+              el.getAttribute("name"),
+              el.id,
+              el.getAttribute("autocomplete"),
+              el.getAttribute("aria-label"),
+              el.getAttribute("placeholder")
+            ].map(clean).join(" ");
+            return sensitiveTextPattern.test(descriptor);
+          };
+          const safeAttribute = (el, name) => {
+            const value = clean(el.getAttribute(name) || "");
+            return value && !sensitiveTextPattern.test(value) ? value.slice(0, 160) : "";
+          };
+          const explicitLabelText = (el) => {
+            if (!el.id) return "";
+            try {
+              const label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+              return label ? clean(label.innerText || label.textContent).slice(0, 160) : "";
+            } catch (error) {
+              return "";
+            }
+          };
+          const controlLabel = (el, sensitive) => {
+            if (sensitive) return "";
+            const tag = (el.localName || "").toLowerCase();
+            const role = clean(el.getAttribute("role") || "").toLowerCase();
+            const candidates = [
+              safeAttribute(el, "aria-label"),
+              safeAttribute(el, "placeholder"),
+              explicitLabelText(el),
+              tag === "button" || tag === "a" || role === "button"
+                ? clean(el.innerText || el.textContent).slice(0, 160)
+                : ""
+            ];
+            return candidates.find((value) => value && !sensitiveTextPattern.test(value)) || "";
+          };
+          const controlMetadata = (el) => {
+            const sensitive = isSensitiveControl(el);
+            const type = clean(el.getAttribute("type") || "");
+            const r = el.getBoundingClientRect();
+            return {
+              tag: el.localName,
+              role: safeAttribute(el, "role"),
+              type: type.slice(0, 80),
+              name: sensitive ? "" : safeAttribute(el, "name"),
+              ariaLabel: sensitive ? "" : safeAttribute(el, "aria-label"),
+              placeholder: sensitive ? "" : safeAttribute(el, "placeholder"),
+              text: controlLabel(el, sensitive),
+              sensitive,
+              selector: pathFor(el),
+              rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }
+            };
+          };
+          const safeSelectedText = () => {
+            const selection = getSelection ? getSelection() : null;
+            if (!selection || selection.rangeCount === 0) return "";
+            if (isControlValueNode(selection.anchorNode) || isControlValueNode(selection.focusNode)) return "";
+            return String(selection).slice(0, 2_000);
+          };
           const links = Array.from(document.links).filter(isVisible).slice(0, 80).map((el) => ({
             text: clean(el.innerText || el.textContent).slice(0, 160),
-            href: el.href,
+            href: safeURL(el.href),
             selector: pathFor(el)
           }));
-          const controls = Array.from(document.querySelectorAll("button,input,textarea,select,a,[role=button],[contenteditable=true]"))
+          const controls = Array.from(document.querySelectorAll("button,input,textarea,select,a,[role=button],[contenteditable]:not([contenteditable='false'])"))
             .filter(isVisible)
             .slice(0, 120)
-            .map((el) => ({
-              tag: el.localName,
-              role: el.getAttribute("role") || "",
-              type: el.getAttribute("type") || "",
-              name: el.getAttribute("name") || "",
-              text: clean(el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder")).slice(0, 160),
-              selector: pathFor(el),
-              rect: (() => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }; })()
-            }));
+            .map(controlMetadata);
           return {
             title: document.title,
-            url: location.href,
-            selectedText: String(getSelection ? getSelection() : ""),
-            visibleText: clean(document.body ? document.body.innerText : "").slice(0, max),
+            url: safeURL(location.href),
+            selectedText: safeSelectedText(),
+            visibleText: visiblePageText(),
             links,
             controls,
             viewport: { width: innerWidth, height: innerHeight, devicePixelRatio },
@@ -761,6 +912,25 @@ enum BrowserAutomation {
           const duration = \(max(0, duration));
           const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
           const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+          const safeURL = (value) => {
+            try {
+              const url = new URL(String(value || ""), location.href);
+              url.username = "";
+              url.password = "";
+              url.search = "";
+              url.hash = "";
+              return url.href;
+            } catch (error) {
+              return String(value || "").split(/[?#]/, 1)[0];
+            }
+          };
+          const sensitiveTextPattern = /\\b(pass(word|code)?|pwd|otp|totp|mfa|2fa|auth(entication|enticator)?|token|secret|security\\s*code|pin|cvv|cvc|card\\s*(number|no)?|credit\\s*card|cc-?num|cc-?csc|expiry|expiration|ssn|social\\s*security)\\b/i;
+          const formValueSelector = "input,textarea,select,[contenteditable]:not([contenteditable='false'])";
+          const safeElementText = (el) => {
+            if (!el || (el.matches && el.matches(formValueSelector))) return "";
+            const value = clean(el.innerText || el.textContent || el.getAttribute("aria-label") || "");
+            return sensitiveTextPattern.test(value) ? "" : value.slice(0, 160);
+          };
           const target = () => {
             if (selector) {
               const el = document.querySelector(selector);
@@ -779,7 +949,7 @@ enum BrowserAutomation {
               found: true,
               tag: el.localName,
               id: el.id || "",
-              text: clean(el.innerText || el.value || el.getAttribute("aria-label") || "").slice(0, 160),
+              text: safeElementText(el),
               rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) }
             };
           };
@@ -800,7 +970,7 @@ enum BrowserAutomation {
             mouse(el, "mouseup");
             mouse(el, "click");
             if (action === "doubleClick") mouse(el, "dblclick", 2);
-            return { action, target: describe(el), url: location.href };
+            return { action, target: describe(el), url: safeURL(location.href) };
           }
           if (action === "hover") {
             mouse(el, "mousemove");
