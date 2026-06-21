@@ -4,6 +4,7 @@ enum BrowserAutomationError: LocalizedError {
     case browserUnavailable
     case pageScriptFailed(String)
     case missingArgument(String)
+    case invalidArgument(String)
     case unsupportedAction(String)
     case tabNotFound(String)
 
@@ -15,6 +16,8 @@ enum BrowserAutomationError: LocalizedError {
             return message
         case .missingArgument(let name):
             return "Missing required argument: \(name)."
+        case .invalidArgument(let message):
+            return message
         case .unsupportedAction(let action):
             return "Unsupported browser action: \(action)."
         case .tabNotFound(let id):
@@ -45,6 +48,21 @@ struct BrowserToolApprovalRequest {
 }
 
 enum BrowserAutomation {
+    private static let minPageTextChars = 500
+    private static let maxPageTextChars = 64 * 1024
+    private static let defaultSnapshotTextChars = 8_000
+    private static let defaultReadPageTextChars = 12_000
+    private static let maxToolTextChars = 8_192
+    private static let maxSelectorChars = 2_048
+    private static let maxKeyChars = 64
+    private static let maxWaitDurationMS = 10_000
+    private static let defaultWaitDurationMS = 750
+    private static let defaultHoldDurationMS = 450
+    private static let defaultScrollAmount = 600.0
+    private static let maxScrollAmount = 4_000.0
+    private static let maxCoordinate = 100_000.0
+    private static let pageScriptTimeoutSeconds = 12.0
+
     static let dynamicTools: [[String: Any]] = [
         [
             "name": "mori_browser_snapshot",
@@ -58,6 +76,8 @@ enum BrowserAutomation {
                     ],
                     "maxTextChars": [
                         "type": "integer",
+                        "minimum": minPageTextChars,
+                        "maximum": maxPageTextChars,
                         "description": "Maximum visible text characters to return from the page. Defaults to 8000."
                     ]
                 ]
@@ -79,18 +99,22 @@ enum BrowserAutomation {
                     ],
                     "tabId": ["type": "string"],
                     "url": ["type": "string"],
-                    "selector": ["type": "string"],
-                    "x": ["type": "number"],
-                    "y": ["type": "number"],
-                    "text": ["type": "string"],
-                    "key": ["type": "string"],
+                    "selector": ["type": "string", "maxLength": maxSelectorChars],
+                    "x": ["type": "number", "minimum": 0, "maximum": maxCoordinate],
+                    "y": ["type": "number", "minimum": 0, "maximum": maxCoordinate],
+                    "text": ["type": "string", "maxLength": maxToolTextChars],
+                    "key": ["type": "string", "maxLength": maxKeyChars],
                     "direction": [
                         "type": "string",
                         "enum": ["up", "down", "left", "right"]
                     ],
-                    "amount": ["type": "number"],
-                    "durationMS": ["type": "integer"],
-                    "maxTextChars": ["type": "integer"]
+                    "amount": ["type": "number", "minimum": 0, "maximum": maxScrollAmount],
+                    "durationMS": ["type": "integer", "minimum": 0, "maximum": maxWaitDurationMS],
+                    "maxTextChars": [
+                        "type": "integer",
+                        "minimum": minPageTextChars,
+                        "maximum": maxPageTextChars
+                    ]
                 ],
                 "required": ["action"]
             ]
@@ -265,7 +289,13 @@ enum BrowserAutomation {
     private static func snapshot(arguments: [String: Any],
                                  store: BrowserStore) async throws -> String {
         let includePage = bool(arguments["includePage"]) ?? true
-        let maxTextChars = int(arguments["maxTextChars"]) ?? 8_000
+        let maxTextChars = try boundedIntArgument(
+            arguments["maxTextChars"],
+            name: "maxTextChars",
+            defaultValue: defaultSnapshotTextChars,
+            min: minPageTextChars,
+            max: maxPageTextChars
+        )
         var payload: [String: Any] = [
             "selectedTabId": store.selectedTab?.id.uuidString ?? "",
             "tabs": store.tabs.map(tabRecord)
@@ -326,7 +356,13 @@ enum BrowserAutomation {
             return BrowserToolResult(text: "Reloaded the page.", success: true)
         case "readPage":
             let tab = try targetTab(arguments: arguments, store: store)
-            let maxTextChars = int(arguments["maxTextChars"]) ?? 12_000
+            let maxTextChars = try boundedIntArgument(
+                arguments["maxTextChars"],
+                name: "maxTextChars",
+                defaultValue: defaultReadPageTextChars,
+                min: minPageTextChars,
+                max: maxPageTextChars
+            )
             let page = try await readPage(tab: tab, maxTextChars: maxTextChars, store: store)
             return BrowserToolResult(text: prettyJSON(page), success: true)
         case "click", "doubleClick", "hover", "hold", "type", "keyPress", "scroll":
@@ -334,14 +370,23 @@ enum BrowserAutomation {
             let result = try await runPageAction(action, arguments: arguments, tab: tab, store: store)
             return BrowserToolResult(text: prettyJSON(result), success: true)
         case "findText":
-            guard let text = string(arguments["text"]) else {
+            guard arguments["text"] != nil else {
                 throw BrowserAutomationError.missingArgument("text")
             }
+            let text = try boundedStringArgument(arguments["text"],
+                                                 name: "text",
+                                                 maxLength: maxToolTextChars)
             try targetTab(arguments: arguments, store: store).find(text)
             return BrowserToolResult(text: "Finding text: \(text)", success: true)
         case "wait":
-            let duration = int(arguments["durationMS"]) ?? 750
-            try await Task.sleep(nanoseconds: UInt64(max(0, duration)) * 1_000_000)
+            let duration = try boundedIntArgument(
+                arguments["durationMS"],
+                name: "durationMS",
+                defaultValue: defaultWaitDurationMS,
+                min: 0,
+                max: maxWaitDurationMS
+            )
+            try await Task.sleep(nanoseconds: UInt64(duration) * 1_000_000)
             return BrowserToolResult(text: "Waited \(duration)ms.", success: true)
         default:
             throw BrowserAutomationError.unsupportedAction(action)
@@ -539,17 +584,20 @@ enum BrowserAutomation {
         case "click", "doubleClick", "hover", "hold":
             return "Codex wants to \(actionLabel(action).lowercased()) in \(tab) at \(targetSummary(arguments))."
         case "type":
-            let text = clippedForApproval(string(arguments["text"]) ?? "")
+            let text = approvalStringSummary(arguments["text"], maxLength: maxToolTextChars)
             return "Codex wants to type into \(tab) at \(targetSummary(arguments)): \(text)"
         case "keyPress":
-            let key = clippedForApproval(string(arguments["key"]) ?? "")
+            let key = approvalStringSummary(arguments["key"], maxLength: maxKeyChars)
             return "Codex wants to press \(key) in \(tab)."
         case "scroll":
-            let direction = string(arguments["direction"]) ?? "down"
-            let amount = string(arguments["amount"]) ?? "default distance"
+            let direction = approvalDirectionSummary(arguments["direction"])
+            let amount = approvalNumberSummary(arguments["amount"],
+                                               defaultText: "default distance",
+                                               min: 0,
+                                               max: maxScrollAmount)
             return "Codex wants to scroll \(direction) by \(amount) in \(tab)."
         case "findText":
-            let text = clippedForApproval(string(arguments["text"]) ?? "")
+            let text = approvalStringSummary(arguments["text"], maxLength: maxToolTextChars)
             return "Codex wants to search \(tab) for \(text)."
         default:
             return "Codex wants to run \(actionLabel(action)) in \(tab)."
@@ -574,12 +622,13 @@ enum BrowserAutomation {
     }
 
     private static func targetSummary(_ arguments: [String: Any]) -> String {
-        if let selector = string(arguments["selector"]),
+        if let selector = boundedApprovalString(arguments["selector"], maxLength: maxSelectorChars),
            !selector.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "selector \(clippedForApproval(selector))"
         }
-        if let x = string(arguments["x"]), let y = string(arguments["y"]) {
-            return "coordinates \(x), \(y)"
+        if let x = boundedApprovalNumber(arguments["x"], min: 0, max: maxCoordinate),
+           let y = boundedApprovalNumber(arguments["y"], min: 0, max: maxCoordinate) {
+            return "coordinates \(formatBound(x)), \(formatBound(y))"
         }
         return "the focused element"
     }
@@ -639,6 +688,49 @@ enum BrowserAutomation {
         return String(text.prefix(maxLength)) + "..."
     }
 
+    private static func approvalStringSummary(_ value: Any?, maxLength: Int) -> String {
+        guard let raw = value else { return "(empty)" }
+        guard let text = boundedApprovalString(raw, maxLength: maxLength) else {
+            return "(invalid: maximum \(maxLength) characters)"
+        }
+        return clippedForApproval(text)
+    }
+
+    private static func boundedApprovalString(_ value: Any?, maxLength: Int) -> String? {
+        guard let raw = value else { return nil }
+        let text = string(raw) ?? ""
+        guard text.count <= maxLength else { return nil }
+        return text
+    }
+
+    private static func approvalDirectionSummary(_ value: Any?) -> String {
+        let direction = string(value) ?? "down"
+        return ["up", "down", "left", "right"].contains(direction)
+            ? direction
+            : "(invalid direction)"
+    }
+
+    private static func approvalNumberSummary(_ value: Any?,
+                                              defaultText: String,
+                                              min: Double,
+                                              max: Double) -> String {
+        guard let number = boundedApprovalNumber(value, min: min, max: max) else {
+            return value == nil ? defaultText : "(invalid number)"
+        }
+        return formatBound(number)
+    }
+
+    private static func boundedApprovalNumber(_ value: Any?,
+                                              min: Double,
+                                              max: Double) -> Double? {
+        guard value != nil,
+              let parsed = number(value),
+              parsed >= min,
+              parsed <= max
+        else { return nil }
+        return parsed
+    }
+
     @MainActor
     private static func targetTab(arguments: [String: Any], store: BrowserStore) throws -> BrowserTab {
         if let id = string(arguments["tabId"]) {
@@ -675,7 +767,7 @@ enum BrowserAutomation {
         try await waitForBrowser(tab, store: store)
         let source = """
         (() => {
-          const max = \(max(500, maxTextChars));
+          const max = \(maxTextChars);
           const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
           const pathFor = (el) => {
             if (!el || el.nodeType !== 1) return "";
@@ -731,7 +823,9 @@ enum BrowserAutomation {
           };
         })()
         """
-        return try await tab.evaluateJavaScript(source)
+        return try await withAutomationTimeout(seconds: pageScriptTimeoutSeconds) {
+            try await tab.evaluateJavaScript(source)
+        }
     }
 
     @MainActor
@@ -740,14 +834,37 @@ enum BrowserAutomation {
                                       tab: BrowserTab,
                                       store: BrowserStore) async throws -> Any {
         try await waitForBrowser(tab, store: store)
-        let selector = jsLiteral(string(arguments["selector"]) ?? "")
-        let text = jsLiteral(string(arguments["text"]) ?? "")
-        let key = jsLiteral(string(arguments["key"]) ?? "")
-        let direction = jsLiteral(string(arguments["direction"]) ?? "down")
-        let x = number(arguments["x"]) ?? -1
-        let y = number(arguments["y"]) ?? -1
-        let amount = number(arguments["amount"]) ?? 600
-        let duration = int(arguments["durationMS"]) ?? 450
+        let selector = jsLiteral(try boundedStringArgument(arguments["selector"],
+                                                           name: "selector",
+                                                           maxLength: maxSelectorChars))
+        let text = jsLiteral(try boundedStringArgument(arguments["text"],
+                                                       name: "text",
+                                                       maxLength: maxToolTextChars))
+        let key = jsLiteral(try boundedStringArgument(arguments["key"],
+                                                      name: "key",
+                                                      maxLength: maxKeyChars))
+        let directionValue = try boundedDirection(arguments["direction"])
+        let direction = jsLiteral(directionValue)
+        let x = try boundedOptionalNumberArgument(arguments["x"],
+                                                  name: "x",
+                                                  min: 0,
+                                                  max: maxCoordinate,
+                                                  missingValue: -1)
+        let y = try boundedOptionalNumberArgument(arguments["y"],
+                                                  name: "y",
+                                                  min: 0,
+                                                  max: maxCoordinate,
+                                                  missingValue: -1)
+        let amount = try boundedNumberArgument(arguments["amount"],
+                                               name: "amount",
+                                               defaultValue: defaultScrollAmount,
+                                               min: 0,
+                                               max: maxScrollAmount)
+        let duration = try boundedIntArgument(arguments["durationMS"],
+                                              name: "durationMS",
+                                              defaultValue: defaultHoldDurationMS,
+                                              min: 0,
+                                              max: maxWaitDurationMS)
         let source = """
         (async () => {
           const action = \(jsLiteral(action));
@@ -758,7 +875,7 @@ enum BrowserAutomation {
           const x = \(x);
           const y = \(y);
           const amount = \(amount);
-          const duration = \(max(0, duration));
+          const duration = \(duration);
           const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
           const clean = (value) => String(value || "").replace(/\\s+/g, " ").trim();
           const target = () => {
@@ -849,7 +966,9 @@ enum BrowserAutomation {
           throw new Error("Unsupported page action: " + action);
         })()
         """
-        return try await tab.evaluateJavaScript(source)
+        return try await withAutomationTimeout(seconds: pageScriptTimeoutSeconds) {
+            try await tab.evaluateJavaScript(source)
+        }
     }
 
     @MainActor
@@ -923,6 +1042,82 @@ enum BrowserAutomation {
         return String(array.dropFirst().dropLast())
     }
 
+    private static func boundedStringArgument(_ value: Any?,
+                                              name: String,
+                                              maxLength: Int) throws -> String {
+        guard let raw = value else { return "" }
+        let text = string(raw) ?? ""
+        guard text.count <= maxLength else {
+            throw BrowserAutomationError.invalidArgument("\(name) is too long; maximum is \(maxLength) characters.")
+        }
+        return text
+    }
+
+    private static func boundedDirection(_ value: Any?) throws -> String {
+        let direction = string(value) ?? "down"
+        guard ["up", "down", "left", "right"].contains(direction) else {
+            throw BrowserAutomationError.invalidArgument("direction must be one of up, down, left, or right.")
+        }
+        return direction
+    }
+
+    private static func boundedIntArgument(_ value: Any?,
+                                           name: String,
+                                           defaultValue: Int,
+                                           min: Int,
+                                           max: Int) throws -> Int {
+        guard value != nil else { return defaultValue }
+        guard let parsed = int(value), parsed >= min, parsed <= max else {
+            throw BrowserAutomationError.invalidArgument("\(name) must be an integer between \(min) and \(max).")
+        }
+        return parsed
+    }
+
+    private static func boundedNumberArgument(_ value: Any?,
+                                              name: String,
+                                              defaultValue: Double,
+                                              min: Double,
+                                              max: Double) throws -> Double {
+        guard value != nil else { return defaultValue }
+        return try boundedOptionalNumberArgument(value,
+                                                 name: name,
+                                                 min: min,
+                                                 max: max,
+                                                 missingValue: defaultValue)
+    }
+
+    private static func boundedOptionalNumberArgument(_ value: Any?,
+                                                      name: String,
+                                                      min: Double,
+                                                      max: Double,
+                                                      missingValue: Double) throws -> Double {
+        guard value != nil else { return missingValue }
+        guard let parsed = number(value), parsed >= min, parsed <= max else {
+            throw BrowserAutomationError.invalidArgument("\(name) must be a finite number between \(formatBound(min)) and \(formatBound(max)).")
+        }
+        return parsed
+    }
+
+    private static func formatBound(_ value: Double) -> String {
+        value.rounded() == value ? String(Int(value)) : String(value)
+    }
+
+    private static func withAutomationTimeout<T>(seconds: Double,
+                                                 operation: @escaping () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw BrowserAutomationError.pageScriptFailed("Timed out running browser automation JavaScript.")
+            }
+            guard let result = try await group.next() else {
+                throw BrowserAutomationError.pageScriptFailed("Browser automation JavaScript did not return a result.")
+            }
+            group.cancelAll()
+            return result
+        }
+    }
+
     private static func string(_ value: Any?) -> String? {
         if let string = value as? String { return string }
         if let value = value { return String(describing: value) }
@@ -938,15 +1133,39 @@ enum BrowserAutomation {
 
     private static func int(_ value: Any?) -> Int? {
         if let int = value as? Int { return int }
-        if let number = value as? NSNumber { return number.intValue }
-        if let string = value as? String { return Int(string) }
+        if let number = value as? NSNumber {
+            let double = number.doubleValue
+            guard double.isFinite,
+                  double >= Double(Int.min),
+                  double <= Double(Int.max),
+                  double.rounded(.towardZero) == double
+            else { return nil }
+            return Int(double)
+        }
+        if let string = value as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let int = Int(trimmed) { return int }
+            guard let double = Double(trimmed),
+                  double.isFinite,
+                  double >= Double(Int.min),
+                  double <= Double(Int.max),
+                  double.rounded(.towardZero) == double
+            else { return nil }
+            return Int(double)
+        }
         return nil
     }
 
     private static func number(_ value: Any?) -> Double? {
-        if let double = value as? Double { return double }
-        if let number = value as? NSNumber { return number.doubleValue }
-        if let string = value as? String { return Double(string) }
+        if let double = value as? Double { return double.isFinite ? double : nil }
+        if let number = value as? NSNumber {
+            let double = number.doubleValue
+            return double.isFinite ? double : nil
+        }
+        if let string = value as? String {
+            let double = Double(string.trimmingCharacters(in: .whitespacesAndNewlines))
+            return double?.isFinite == true ? double : nil
+        }
         return nil
     }
 }
